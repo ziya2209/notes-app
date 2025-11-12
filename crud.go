@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"log"
 	"net/http"
 	"notes/models"
 	"os"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/redis/go-redis/v9"
 	"gorm.io/gorm"
 )
 
@@ -138,6 +140,14 @@ func CreateNotes(c *gin.Context) {
 		})
 		return
 	}
+	// invalidate existing cache - if any
+	pattern := "notes:user:" + strconv.Itoa(int(user.ID)) + "*"
+
+	err = DeleteKeysByPatternClassic(c, pattern)
+	if err != nil {
+		log.Println("could not delete exiting cache, err:", err)
+	}
+
 	c.JSON(200, gin.H{
 		"msg": "note created succefully ",
 	})
@@ -184,6 +194,14 @@ func DeleteNotes(c *gin.Context) {
 		})
 		return
 	}
+	// invalidate existing cache - if any
+	pattern := "notes:user:" + strconv.Itoa(int(user.ID)) + "*"
+
+	err = DeleteKeysByPatternClassic(c, pattern)
+	if err != nil {
+		log.Println("could not delete exiting cache, err:", err)
+	}
+
 	c.JSON(200, gin.H{
 		"msg": "note deleted successfully",
 	})
@@ -246,6 +264,13 @@ func UpdatedNotes(c *gin.Context) {
 		return
 
 	}
+	// invalidate existing cache - if any
+	pattern := "notes:user:" + strconv.Itoa(int(user.ID)) + "*"
+	err = DeleteKeysByPatternClassic(c, pattern)
+	if err != nil {
+		log.Println("could not delete exiting cache, err:", err)
+	}
+
 	c.JSON(200, gin.H{
 		"msg": "note updated sucessfully",
 	})
@@ -313,6 +338,13 @@ func partialUpdate(c *gin.Context) {
 
 	}
 
+	// invalidate existing cache - if any
+	pattern := "notes:user:" + strconv.Itoa(int(user.ID)) + "*"
+	err = DeleteKeysByPatternClassic(c, pattern)
+	if err != nil {
+		log.Println("could not delete exiting cache, err:", err)
+	}
+
 	c.JSON(200, gin.H{
 		"msg": "note updated sucessfully",
 	})
@@ -360,22 +392,40 @@ func readNotes(c *gin.Context) {
 
 		}
 	}
+	// check redis if notes exists
+	// 1. create cache key
+	key := makeCacheKey(strconv.Itoa(int(user.ID)), pageStr, limitStr)
 	offset := (page - 1) * limit
 	var notes []models.Note
-
-	qurey := dbCon.Where("user_id = ?", user.ID).Order("created_at DESC")
-	// if no query params, only fetch latest ten
-	if pageStr == "" && limitStr == "" {
-		qurey = qurey.Limit(10)
-	} else {
-		qurey = qurey.Limit(limit).Offset(offset)
-	}
-	err := qurey.Find(&notes).Error
-	if err != nil {
+	err := getFromRedis(c, rdb, key, &notes)
+	if err != nil && err != redis.Nil {
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": "failed to fetch notes from database",
+			"error": " get error from redis" + err.Error(),
 		})
 		return
+
+	}
+	if err == redis.Nil {
+
+		qurey := dbCon.Where("user_id = ?", user.ID).Order("created_at DESC")
+		// if no query params, only fetch latest ten
+		if pageStr == "" && limitStr == "" {
+			qurey = qurey.Limit(10)
+		} else {
+			qurey = qurey.Limit(limit).Offset(offset)
+		}
+		err = qurey.Find(&notes).Error
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{
+				"error": "failed to fetch notes from database",
+			})
+			return
+		}
+		// set to redis this data as cache
+		err = setToRedis(c, key, notes, time.Hour)
+		if err != nil {
+			fmt.Println("failed to add data in redis", err)
+		}
 	}
 	c.JSON(200, gin.H{
 		"page":  page,
